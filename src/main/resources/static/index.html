@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comptes bancaires · CQRS & Event Sourcing</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --muted:#667085; --line:#e4e7ec; --accent:#3b5bdb; --ok:#2f9e44; --ko:#e03131; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 24px; background:var(--card); border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:18px; margin:0; }
+  header a { color:var(--accent); margin-left:16px; text-decoration:none; }
+  main { display:grid; grid-template-columns: 1.2fr 1fr; gap:16px; padding:16px 24px; max-width:1400px; margin:auto; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; }
+  td.num { text-align:right; font-variant-numeric: tabular-nums; }
+  tr.sel { background:#edf2ff; }
+  tbody tr { cursor:pointer; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size:12px; }
+  form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  input, select, button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; }
+  input { width:120px; }
+  button { background:var(--accent); color:#fff; border-color:var(--accent); cursor:pointer; }
+  button.ghost { background:#fff; color:var(--accent); }
+  .badge { padding:2px 8px; border-radius:10px; font-size:12px; background:#f1f3f5; }
+  .ACTIVATED { background:#d3f9d8; color:#2b8a3e; } .SUSPENDED { background:#fff3bf; color:#e67700; } .BLOCKED { background:#ffe3e3; color:#c92a2a; }
+  .CREDIT { color:var(--ok); } .DEBIT { color:var(--ko); }
+  #msg { min-height:20px; margin-bottom:8px; }
+  #msg.err { color:var(--ko); } #msg.ok { color:var(--ok); }
+  #live li { padding:4px 0; border-bottom:1px dashed var(--line); list-style:none; }
+  #live { padding:0; margin:0; max-height:260px; overflow:auto; }
+  .muted { color:var(--muted); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gestion des comptes · CQRS + Event Sourcing (Axon)</h1>
+  <nav><a href="/swagger-ui.html" target="_blank">Swagger UI</a><a href="http://localhost:8024" target="_blank">Axon Server</a></nav>
+</header>
+<main>
+  <section>
+    <h2>Comptes <span class="muted">(côté lecture : GET /query/accounts/all)</span></h2>
+    <form id="addForm">
+      <input id="initialBalance" type="number" min="0" step="0.01" placeholder="Solde initial" required>
+      <input id="currency" value="MAD" placeholder="Devise" required>
+      <button>Créer un compte</button>
+      <button type="button" class="ghost" id="refresh">Rafraîchir</button>
+    </form>
+    <div id="msg"></div>
+    <table>
+      <thead><tr><th>Id</th><th>Créé le</th><th>Statut</th><th class="num">Solde</th></tr></thead>
+      <tbody id="accounts"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Compte sélectionné : <span id="selId" class="mono muted">aucun</span></h2>
+    <form id="opForm">
+      <input id="amount" type="number" min="0.01" step="0.01" placeholder="Montant" required>
+      <button data-op="credit">Créditer</button>
+      <button data-op="debit">Débiter</button>
+      <select id="status"><option>ACTIVATED</option><option>SUSPENDED</option><option>BLOCKED</option></select>
+      <button type="button" class="ghost" id="statusBtn">Changer le statut</button>
+    </form>
+
+    <h2>Temps réel <span class="muted">(SSE : /query/accounts/watch/{id})</span></h2>
+    <ul id="live"><li class="muted">Sélectionnez un compte…</li></ul>
+
+    <h2 style="margin-top:16px">Relevé <span class="muted">(GET /query/accounts/statement/{id})</span></h2>
+    <table>
+      <thead><tr><th>Date</th><th>Type</th><th class="num">Montant</th></tr></thead>
+      <tbody id="statement"></tbody>
+    </table>
+
+    <h2 style="margin-top:16px">Event Store <span class="muted">(GET /commands/accounts/events/{id})</span></h2>
+    <table>
+      <thead><tr><th>#</th><th>Événement</th><th>Payload</th></tr></thead>
+      <tbody id="events" class="mono"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let selected = null, source = null;
+const fmt = n => Number(n).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const date = d => d ? new Date(d).toLocaleString('fr-FR') : '';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+
+function say(text, ok = true) { $('msg').textContent = text; $('msg').className = ok ? 'ok' : 'err'; }
+
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  const text = await res.text();
+  if (!res.ok) { let m = text; try { m = JSON.parse(text).error || text; } catch {} throw new Error(m); }
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+// Le modèle de lecture est mis à jour de façon asynchrone (consistance à terme) : on attend un peu.
+const later = fn => setTimeout(fn, 400);
+
+async function loadAccounts() {
+  const accounts = await api('GET', '/query/accounts/all');
+  $('accounts').innerHTML = accounts.map(a => `
+    <tr data-id="${esc(a.id)}" class="${a.id === selected ? 'sel' : ''}">
+      <td class="mono">${esc(a.id.slice(0, 8))}…</td><td>${date(a.createdAt)}</td>
+      <td><span class="badge ${esc(a.status)}">${esc(a.status)}</span></td>
+      <td class="num">${fmt(a.balance)} ${esc(a.currency)}</td></tr>`).join('')
+    || '<tr><td colspan="4" class="muted">Aucun compte</td></tr>';
+}
+
+async function loadDetails() {
+  if (!selected) return;
+  const st = await api('GET', `/query/accounts/statement/${selected}`);
+  $('statement').innerHTML = st.operations.map(o => `
+    <tr><td>${date(o.date)}</td><td class="${o.type}">${o.type}</td><td class="num">${fmt(o.amount)}</td></tr>`).join('')
+    || '<tr><td colspan="3" class="muted">Aucune opération</td></tr>';
+  const events = await api('GET', `/commands/accounts/events/${selected}`);
+  $('events').innerHTML = events.map(e => `
+    <tr><td>${e.sequence}</td><td>${esc(e.type)}</td><td>${esc(JSON.stringify(e.payload))}</td></tr>`).join('');
+}
+
+function watch(id) {
+  if (source) source.close();
+  $('live').innerHTML = '';
+  source = new EventSource(`/query/accounts/watch/${id}`);
+  source.onmessage = msg => {
+    const op = JSON.parse(msg.data);
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="${op.type}">${op.type === 'CREDIT' ? '+' : '−'}${fmt(op.amount)}</span>
+      <span class="muted">· ${date(op.date)} · solde ${fmt(op.account.balance)}</span>`;
+    $('live').prepend(li);
+    loadAccounts();
+  };
+}
+
+function select(id) {
+  selected = id;
+  $('selId').textContent = id;
+  watch(id);
+  loadAccounts();
+  loadDetails();
+}
+
+$('accounts').onclick = e => { const tr = e.target.closest('tr[data-id]'); if (tr) select(tr.dataset.id); };
+$('refresh').onclick = () => { loadAccounts(); loadDetails(); };
+
+$('addForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const id = await api('POST', '/commands/accounts/add', { initialBalance: +$('initialBalance').value, currency: $('currency').value });
+    say(`Compte créé : ${id}`);
+    later(() => select(id));
+  } catch (err) { say(err.message, false); }
+};
+
+$('opForm').onsubmit = async e => {
+  e.preventDefault();
+  if (!selected) return say('Sélectionnez un compte', false);
+  const op = e.submitter.dataset.op;
+  try {
+    await api('POST', `/commands/accounts/${op}`, { accountId: selected, amount: +$('amount').value });
+    say(`${op === 'credit' ? 'Crédit' : 'Débit'} effectué`);
+    later(loadDetails);
+  } catch (err) { say(err.message, false); }
+};
+
+$('statusBtn').onclick = async () => {
+  if (!selected) return say('Sélectionnez un compte', false);
+  try {
+    await api('PUT', '/commands/accounts/status', { accountId: selected, status: $('status').value });
+    say('Statut mis à jour');
+    later(() => { loadAccounts(); loadDetails(); });
+  } catch (err) { say(err.message, false); }
+};
+
+loadAccounts().catch(err => say(err.message, false));
+</script>
+</body>
+</html>
