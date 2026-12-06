@@ -17,21 +17,8 @@ sélectionné avec, de haut en bas :*
 
 ## Architecture
 
-```
-            ┌──────────── CÔTÉ COMMANDE ────────────┐          ┌────────────── CÔTÉ LECTURE ──────────────┐
- REST ───▶  AccountCommandController                │          │  AccountQueryController  ◀─── REST / SSE
-            │   CommandGateway.send(...)            │          │     QueryGateway.query / subscriptionQuery
-            ▼                                       │          │              ▲
-         AccountAggregate                           │          │     AccountQueryHandler (@QueryHandler)
-          @CommandHandler  = fonction de décision   │          │              ▲  lit
-          @EventSourcingHandler = fonction d'évol.  │          │     PostgreSQL : Account, AccountOperation
-            │ AggregateLifecycle.apply(event)       │          │              ▲  écrit
-            ▼                                       │          │     AccountEventHandler (@EventHandler)
-        ┌────────── Event Store ──────────┐         │          │       + QueryUpdateEmitter ──▶ SSE (Flux)
-        │ Axon Server (gRPC 8124)         │─────────┼──────────┼──────────────┘
-        │  ou PostgreSQL (profil "jpa")   │  événements        │
-        └─────────────────────────────────┘                    └──────────────────────────────────────────┘
-```
+![Architecture CQRS et Event Sourcing avec Axon](docs/screenshots/architecture.png)
+
 
 ## Structure
 
