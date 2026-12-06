@@ -6,6 +6,15 @@ suivre les opérations en temps réel (SSE).
 
 Stack : Java 21 · Spring Boot 3.4 · Axon Framework 4.10 · Axon Server · PostgreSQL · Reactor · SpringDoc.
 
+![Front-end temps réel](docs/screenshots/00-frontend-temps-reel.png)
+
+*Front-end (http://localhost:8066). À gauche, la liste des comptes (côté lecture). À droite, le compte
+sélectionné avec, de haut en bas :*
+- *le flux **temps réel** (SSE) : chaque crédit ou débit apparaît dès qu'il est projeté ;*
+- *le **relevé** lu dans la base de lecture ;*
+- *les événements bruts de l'**Event Store** (`AccountCreatedEvent` → `AccountActivatedEvent` →
+  `AccountCreditedEvent` → `AccountDebitedEvent`), qui permettent de reconstruire l'état du compte.*
+
 ## Architecture
 
 ```
@@ -143,19 +152,3 @@ car l'agrégat émet `AccountCreatedEvent` puis `AccountActivatedEvent`. Les aut
 montrent les effets des opérations précédentes : solde après crédit et débit, statut `BLOCKED`.
 
 ![Liste des comptes](docs/screenshots/04-swagger-all-accounts.png)
-
-## Notes techniques
-
-- **Sérialisation** (comme le repo de référence) : `axon.serializer.events=jackson`, donc les payloads
-  des événements sont stockés en JSON dans l'Event Store. `axon.serializer.messages=xstream` pour les
-  commandes, requêtes et réponses : XStream conserve les types (par exemple une réponse `List<Account>`).
-  XStream ne gère pas les `record` Java, c'est pourquoi les commandes, les requêtes et `AccountStatementDTO`
-  sont des classes Lombok (`@Getter @AllArgsConstructor`, champs `final`). Les événements restent des
-  `record`, car ils passent par Jackson.
-- **Consistance à terme** : le modèle de lecture est mis à jour de manière asynchrone (tracking event
-  processor). Une lecture faite juste après une commande peut donc encore montrer l'ancien état.
-- **Replay** : `AccountEventHandler` (processing group `accounts-projection`) définit un `@ResetHandler`
-  qui vide la base de lecture avant de rejouer les événements.
-- `ddl-auto=update` conserve l'Event Store JPA et les tokens entre deux redémarrages.
-
-Voir [VERIFICATION.md](VERIFICATION.md) pour l'analyse de conformité du repo de référence.
